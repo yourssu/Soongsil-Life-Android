@@ -97,21 +97,10 @@ class GradeViewModel @Inject constructor(
                     _uiState.update { it.copy(isLoading = true) }
                 }
 
-                lmsAuthRepository.ensureActiveSession()
-                    .onFailure { throwable ->
-                        _uiState.update {
-                            it.copy(
-                                isLoading = false,
-                                loginRequired = throwable.isLmsLoginRequired()
-                            )
-                        }
-                        updateRefreshError(throwable.toUserFriendlyMessage())
-                        hideRefreshPopupAfterDelay()
-                        return@launch
-                    }
-
-                // 1단계: 학기 목록만 먼저 단독 조회하여 첫 대기 시간을 최소화합니다.
-                gradeRepository.getSemesters()
+                // 1단계: 세션을 확보해 학기 목록을 조회하고, 세션 만료 시 강제 재로그인 후 1회 재시도합니다.
+                lmsAuthRepository.runWithSessionRetry {
+                    gradeRepository.getSemesters()
+                }
                     .onSuccess { semesters ->
                         // 2단계: 학기별 상세 성적과 성적 요약표(평점/석차)를 동시에 병렬로 조회합니다.
                         refreshAllSemesterGradesAndSummary(
@@ -120,7 +109,12 @@ class GradeViewModel @Inject constructor(
                         )
                     }
                     .onFailure { throwable ->
-                        _uiState.update { it.copy(isLoading = false) }
+                        _uiState.update {
+                            it.copy(
+                                isLoading = false,
+                                loginRequired = throwable.isLmsLoginRequired()
+                            )
+                        }
                         updateRefreshError(throwable.toUserFriendlyMessage())
                         hideRefreshPopupAfterDelay()
                     }
@@ -162,16 +156,22 @@ class GradeViewModel @Inject constructor(
         )
 
         val (summariesResult, semesterResults) = coroutineScope {
-            // 성적 요약표(평점, 석차) 조회를 학기별 상세 성적들과 함께 비동기 병렬로 실행합니다.
-            val summariesDeferred = async { gradeRepository.getGradeSummaries() }
+            // 성적 요약표(평점, 석차) 조회를 세션 만료 재시도와 함께 비동기 병렬로 실행합니다.
+            val summariesDeferred = async {
+                lmsAuthRepository.runWithSessionRetry {
+                    gradeRepository.getGradeSummaries()
+                }
+            }
 
-            // 각 학기별 상세 성적 조회를 비동기 병렬로 실행합니다.
+            // 각 학기별 상세 성적 조회를 세션 만료 재시도와 함께 비동기 병렬로 실행합니다.
             val semesterDeferreds = semesters.map { semester ->
                 async {
-                    val result = gradeRepository.refreshSemesterGrade(
-                        year = semester.year,
-                        semester = Semester.valueOf(semester.semesterName)
-                    )
+                    val result = lmsAuthRepository.runWithSessionRetry {
+                        gradeRepository.refreshSemesterGrade(
+                            year = semester.year,
+                            semester = Semester.valueOf(semester.semesterName)
+                        )
+                    }
                     val currentStep = completedCount.incrementAndGet()
                     // 각 학기 성적 조회가 끝날 때마다 탑바 프로그레스바 진행 단계를 갱신합니다.
                     updateRefreshLoading(
@@ -209,7 +209,11 @@ class GradeViewModel @Inject constructor(
         } ?: summariesResult.exceptionOrNull()
 
         if (failure != null) {
-            updateRefreshError(failure.message)
+            // 재로그인 과정에서 인증 정보가 무효화된 경우 로그인 화면으로 이동시킵니다.
+            if (failure.isLmsLoginRequired()) {
+                _uiState.update { it.copy(loginRequired = true) }
+            }
+            updateRefreshError(failure.toUserFriendlyMessage())
             hideRefreshPopupAfterDelay()
             return
         }
